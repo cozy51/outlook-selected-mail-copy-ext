@@ -9,6 +9,16 @@ const metadata = document.getElementById('metadata');
 const target = document.getElementById('target');
 let message = null;
 let copiedText = null; // 最後にクリップボードへ書き込んだ内容
+let loadSeq = 0; // 再取得や対象切替で古い読み取り結果が後から反映されないようにする
+// Outlookのタブが重い・応答しないときに、ポップアップが固まったように見えないよう待ち時間に上限を設ける。
+const EXTRACT_TIMEOUT_MS = 10000;
+const SENDER_TIMEOUT_MS = 3000;
+const SLOW_NOTICE_MS = 1200;
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 function format(m) {
   if (!metadata.checked) return m.body;
   // 取得できなかった項目は見出しも含めて表示しない。
@@ -56,28 +66,50 @@ async function copyCurrent(reason) {
   updateCopiedState();
 }
 async function load() {
+  const seq = ++loadSeq;
+  const stale = () => seq !== loadSeq;
   message = null; copiedText = null; copyBtn.disabled = true;
   updateCopiedState();
   status.textContent = '選択中のメールを確認しています…'; status.classList.remove('error', 'ok');
   preview.textContent = '取得中…';
+  // Outlook側の処理が混んでいて時間がかかっているときは、待っていることを表示する。
+  const slowTimer = setTimeout(() => {
+    if (!stale() && !message) status.textContent = 'Outlookの応答を待っています…（画面の読み込み中は時間がかかることがあります）';
+  }, SLOW_NOTICE_MS);
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !/^https:\/\/(outlook\.office\.com|outlook\.office365\.com|outlook\.live\.com|outlook\.cloud\.microsoft)(\/|$)/i.test(tab.url || '')) {
       throw new Error('OutlookのWeb版を開いてください。');
     }
-    const result = await chrome.scripting.executeScript({ target: {tabId: tab.id}, func: extractCurrentMail, args: [target.value] });
+    const result = await withTimeout(
+      chrome.scripting.executeScript({ target: {tabId: tab.id}, func: extractCurrentMail, args: [target.value] }),
+      EXTRACT_TIMEOUT_MS,
+      'Outlookのタブが応答しませんでした。読み込みが終わってから「再取得」を押してください。'
+    );
+    if (stale()) return;
     const value = result?.[0]?.result;
     if (!value?.ok) throw new Error(value?.error || 'メールを取得できませんでした。');
     message = value;
-    message.sender = await detectSender(tab.id, value.sender);
+    message.sender = cleanSenderName(value.sender);
     message.date = formatMailDate(value.date) || '';
+    // 本文は先に表示し、差出人の確認を待つ間も内容を見られるようにする。
+    render();
+    copyBtn.disabled = true;
+    status.textContent = '差出人を確認しています…';
+    message.sender = await detectSender(tab.id, value.sender);
+    if (stale()) return;
     render();
     // ボタンを押さなくても、取得できた時点でクリップボードへコピーする。
     await copyCurrent('open');
+    if (stale()) return;
     if (value.notes?.length && status.classList.contains('ok')) status.textContent += `（${value.notes.join('、')}）`;
   } catch (e) {
+    if (stale()) return;
+    message = null; copyBtn.disabled = true; updateCopiedState();
     status.textContent = e.message || String(e); status.classList.remove('ok'); status.classList.add('error');
     preview.textContent = 'Outlookで対象のメールを1件開いてから「再取得」を押してください。';
+  } finally {
+    clearTimeout(slowTimer);
   }
 }
 // OLM-Achiver と同じ方法で差出人を判定する。画面上の複数の手がかり（差出人欄・
@@ -86,16 +118,16 @@ async function load() {
 async function detectSender(tabId, fallback) {
   let best = null;
   try {
-    const results = await chrome.scripting.executeScript({ target: {tabId}, func: collectSenderCandidates });
+    // 差出人の判定が長引くときは、本文取得時に読めた差出人で先に進める。
+    const results = await withTimeout(
+      chrome.scripting.executeScript({ target: {tabId}, func: collectSenderCandidates }),
+      SENDER_TIMEOUT_MS,
+      '差出人の判定が時間内に終わりませんでした'
+    );
     const scan = results?.[0]?.result;
     if (scan?.ok) [best] = rankSenders(scan);
   } catch (e) {
     console.warn('差出人の判定に失敗しました', e);
-  } finally {
-    // 本文に付けた目印を外す。
-    chrome.scripting.executeScript({ target: {tabId}, func: () => {
-      document.querySelectorAll('[data-osmc-target]').forEach(el => el.removeAttribute('data-osmc-target'));
-    } }).catch(() => {});
   }
   if (best && best.score >= CONFIDENT_SENDER_SCORE) {
     return best.address && best.name !== best.address ? `${best.name} <${best.address}>` : best.name;
